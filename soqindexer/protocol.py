@@ -4,7 +4,9 @@ Wire: OP_RETURN OP_13 (6a5d) + LEB128 tag/value integers.
 Etch = commit/reveal: the reveal spends a commit output whose tx carries
 `OP_RETURN COMMIT:<HASH256(message)>` and is >= COMMIT_DEPTH blocks old; else cenotaph.
 Mint = tag 20 = soqune_id, exactly `amount` once per tx, within cap and height window.
-Transfer = spend token UTXOs + pointer; units move to the pointed output.
+Transfer = spend token UTXOs + pointer; units move to the pointed output. Any token UTXO a
+transaction spends is allocated to its target output (pointer, else the first address output),
+including spends with no message and cenotaphs; if there is no address output they are burned.
 
 All writes are height-stamped and journaled so `rollback_protocol(db, fork)` can undo
 every effect above a fork height. `apply` never commits — the block owns the transaction.
@@ -101,15 +103,21 @@ def _output_target(outputs, pointer):
     return targets[0]
 
 
-def _transfer(db, txid, height, parsed, inputs, outputs):
-    per, src = {}, {}
+def _allocate_inputs(db, txid, height, pointer, inputs, outputs):
+    """Move every token UTXO this transaction spends to the transaction's target.
+
+    This is the *default allocation*. The target is the pointer output, else the first
+    address output (`_output_target`). A spend with **no** Soqunes message, a cenotaph and
+    a transfer all use it, so units are never left stranded on a spent outpoint. If the
+    transaction has no address output, the consumed units are not re-credited (burned).
+    """
+    per = {}
     for ptxid, pvout in inputs:
         for r in db.fetchall("SELECT soqune_id,address,units,height FROM soqune_utxos WHERE txid=? AND vout=?", (ptxid, int(pvout))):
             sid, u = int(r["soqune_id"]), int(r["units"])
             if u <= 0:
                 continue
             per[sid] = per.get(sid, 0) + u
-            src.setdefault(sid, r["address"])
             # journal the consumed token UTXO so a rollback can restore it
             db.execute("INSERT INTO soqune_undo_utxos(height,txid,soqune_id,src_txid,src_vout,address,units,src_height) VALUES(?,?,?,?,?,?,?,?)",
                        (height, txid, sid, ptxid, int(pvout), r["address"], u, r["height"]))
@@ -117,7 +125,7 @@ def _transfer(db, txid, height, parsed, inputs, outputs):
             _debit(db, sid, r["address"], u)
     if not per:
         return
-    vout, dest = _output_target(outputs, parsed["pointer"])
+    vout, dest = _output_target(outputs, pointer)
     if not dest:
         return
     for sid, u in per.items():
@@ -150,7 +158,7 @@ def _mint(db, txid, height, parsed, outputs):
     db.execute("UPDATE soqune_tokens SET minted=minted+1 WHERE soqune_id=?", (sid,))
     _credit(db, sid, dest, amount)
     db.execute("INSERT INTO soqune_utxos(soqune_id,txid,vout,address,units,height) VALUES(?,?,?,?,?,?) "
-               "ON CONFLICT(txid,vout,soqune_id) DO UPDATE SET address=excluded.address, units=excluded.units, height=excluded.height",
+               "ON CONFLICT(txid,vout,soqune_id) DO UPDATE SET address=excluded.address, units=soqune_utxos.units+excluded.units, height=excluded.height",
                (sid, txid, vout, dest, amount, height))
     _event(db, "mint", sid, dest, amount, txid, height)
 
@@ -177,7 +185,7 @@ def _etch(db, txid, height, tx_index, message_hex, parsed, inputs, outputs):
         if dest:
             _credit(db, sid, dest, premine)
             db.execute("INSERT INTO soqune_utxos(soqune_id,txid,vout,address,units,height) VALUES(?,?,?,?,?,?) "
-                       "ON CONFLICT(txid,vout,soqune_id) DO UPDATE SET address=excluded.address, units=excluded.units, height=excluded.height",
+                       "ON CONFLICT(txid,vout,soqune_id) DO UPDATE SET address=excluded.address, units=soqune_utxos.units+excluded.units, height=excluded.height",
                        (sid, txid, vout, dest, premine, height))
     _event(db, "etch", sid, name, 0, txid, height)
 
@@ -186,28 +194,30 @@ def apply(conn, txid, height, tx_index, inputs, outputs):
     """Apply one transaction's Soqunes effects. Never commits."""
     db = as_db(conn)
     script = soqunes_script(outputs)
-    if not script:
+    if script is not None and _applied(db, txid):
         return
-    if _applied(db, txid):
-        return
-    try:
-        ints = codec.soqunes_ints(bytes.fromhex(script))
-    except (ValueError, TypeError):
-        _mark(db, txid, height)           # malformed payload -> cenotaph
-        return
-    if ints is None:
-        return
-    parsed = parse(ints)
-    if parsed["cenotaph"]:
+    parsed = None
+    is_message = False
+    if script is not None:
+        try:
+            ints = codec.soqunes_ints(bytes.fromhex(script))
+        except (ValueError, TypeError):
+            ints, is_message = None, True          # 6a5d present, malformed payload -> cenotaph
+        else:
+            is_message = ints is not None          # an unsupported push opcode is not a message
+        if ints is not None:
+            parsed = parse(ints)
+    valid = parsed is not None and not parsed["cenotaph"]
+    # Default allocation first: any token UTXO spent here follows the transaction, whether it
+    # carries no message, a cenotaph or a transfer. Units are never left on a spent outpoint.
+    _allocate_inputs(db, txid, height, parsed["pointer"] if valid else None, inputs, outputs)
+    if valid:
+        if parsed["mint"] is not None:
+            _mint(db, txid, height, parsed, outputs)
+        elif parsed["etch"] is not None:
+            _etch(db, txid, height, tx_index, script, parsed, inputs, outputs)
+    if is_message:
         _mark(db, txid, height)
-        return
-    if parsed["mint"] is not None:
-        _mint(db, txid, height, parsed, outputs)
-    elif parsed["etch"] is not None:
-        _etch(db, txid, height, tx_index, script, parsed, inputs, outputs)
-    elif parsed["pointer"] is not None:
-        _transfer(db, txid, height, parsed, inputs, outputs)
-    _mark(db, txid, height)
 
 
 def rollback_protocol(conn, fork):

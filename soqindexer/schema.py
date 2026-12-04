@@ -7,11 +7,12 @@ from .db import as_db
 
 CHAIN_TABLES = ("address_txs", "addresses", "tx_outputs", "tx_inputs", "transactions", "utxos", "blocks", "block_undo")
 PROTOCOL_TABLES = ("soqune_events", "soqune_utxos", "soqune_undo_utxos", "soqune_balances", "soqune_tokens", "soqune_applied")
+INSCRIPTION_TABLES = ("inscription_undo", "inscription_transfers", "traits", "inscriptions", "inscription_content", "sat_ranges", "sat_meta")
 MEMPOOL_TABLES = ("mempool",)
 
 _TYPES = {
-    "sqlite": {"int": "INTEGER", "big": "INTEGER", "real": "REAL", "text": "TEXT", "serial": "INTEGER PRIMARY KEY AUTOINCREMENT"},
-    "postgres": {"int": "INTEGER", "big": "BIGINT", "real": "DOUBLE PRECISION", "text": "TEXT", "serial": "BIGSERIAL PRIMARY KEY"},
+    "sqlite": {"int": "INTEGER", "big": "INTEGER", "real": "REAL", "text": "TEXT", "blob": "BLOB", "serial": "INTEGER PRIMARY KEY AUTOINCREMENT"},
+    "postgres": {"int": "INTEGER", "big": "BIGINT", "real": "DOUBLE PRECISION", "text": "TEXT", "blob": "BYTEA", "serial": "BIGSERIAL PRIMARY KEY"},
 }
 
 
@@ -95,6 +96,40 @@ def ddl(dialect="sqlite"):
       units {t['big']} NOT NULL DEFAULT 0, txid {t['text']}, height {t['big']}, created_at {t['big']} NOT NULL
     );
     CREATE TABLE IF NOT EXISTS soqune_applied(txid {t['text']} PRIMARY KEY, applied_at {t['big']} NOT NULL, height {t['big']});
+    CREATE TABLE IF NOT EXISTS sat_ranges(
+      txid {t['text']} NOT NULL, vout {t['int']} NOT NULL, seq {t['int']} NOT NULL,
+      start_sat {t['big']} NOT NULL, end_sat {t['big']} NOT NULL, height {t['big']} NOT NULL DEFAULT 0,
+      spent_by_txid {t['text']}, spent_height {t['big']},
+      PRIMARY KEY(txid,vout,seq)
+    );
+    CREATE TABLE IF NOT EXISTS sat_meta(key {t['text']} PRIMARY KEY, value {t['text']});
+    CREATE TABLE IF NOT EXISTS inscriptions(
+      inscription_id {t['text']} PRIMARY KEY, txid {t['text']} NOT NULL, vout {t['int']} NOT NULL,
+      sat {t['big']} NOT NULL, address {t['text']}, content_type {t['text']}, content_len {t['big']} NOT NULL DEFAULT 0,
+      content_hash {t['text']}, parent {t['text']}, metaprotocol {t['text']}, pointer {t['int']},
+      content {t['text']}, metadata {t['text']}, properties {t['text']}, properties_encoding {t['text']},
+      chunk_index {t['int']} NOT NULL DEFAULT 0, chunk_count {t['int']} NOT NULL DEFAULT 1,
+      height {t['big']} NOT NULL, timestamp {t['big']} NOT NULL,
+      spent_by_txid {t['text']}, spent_height {t['big']}
+    );
+    CREATE TABLE IF NOT EXISTS inscription_content(
+      content_hash {t['text']} PRIMARY KEY, content_type {t['text']}, size {t['big']} NOT NULL DEFAULT 0,
+      chunk_count {t['int']} NOT NULL DEFAULT 1, content {t['text']}, complete {t['int']} NOT NULL DEFAULT 0,
+      height {t['big']} NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS traits(
+      inscription_id {t['text']} NOT NULL, name {t['text']} NOT NULL, value {t['text']},
+      value_type {t['text']} NOT NULL DEFAULT 'text', height {t['big']} NOT NULL,
+      PRIMARY KEY(inscription_id,name)
+    );
+    CREATE TABLE IF NOT EXISTS inscription_transfers(
+      inscription_id {t['text']} NOT NULL, txid {t['text']} NOT NULL,
+      from_address {t['text']}, to_address {t['text']}, height {t['big']} NOT NULL, timestamp {t['big']} NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS inscription_undo(
+      height {t['big']} NOT NULL, inscription_id {t['text']} NOT NULL, prev_address {t['text']},
+      prev_txid {t['text']}, prev_vout {t['int']}, prev_spent_by_txid {t['text']}, prev_spent_height {t['big']}
+    );
     """
 
 
@@ -117,6 +152,19 @@ def index_ddl():
     CREATE INDEX IF NOT EXISTS idx_sutxo_height ON soqune_utxos(height);
     CREATE INDEX IF NOT EXISTS idx_sundo_height ON soqune_undo_utxos(height);
     CREATE INDEX IF NOT EXISTS idx_sapplied_height ON soqune_applied(height);
+    CREATE INDEX IF NOT EXISTS idx_sat_ranges_outpoint ON sat_ranges(txid,vout);
+    CREATE INDEX IF NOT EXISTS idx_sat_ranges_spent ON sat_ranges(spent_by_txid);
+    CREATE INDEX IF NOT EXISTS idx_sat_ranges_height ON sat_ranges(height);
+    CREATE INDEX IF NOT EXISTS idx_sat_ranges_start ON sat_ranges(start_sat);
+    CREATE INDEX IF NOT EXISTS idx_sat_ranges_end ON sat_ranges(end_sat);
+    CREATE INDEX IF NOT EXISTS idx_inscriptions_sat ON inscriptions(sat);
+    CREATE INDEX IF NOT EXISTS idx_inscriptions_height ON inscriptions(height);
+    CREATE INDEX IF NOT EXISTS idx_inscriptions_parent ON inscriptions(parent);
+    CREATE INDEX IF NOT EXISTS idx_inscriptions_metaprotocol ON inscriptions(metaprotocol);
+    CREATE INDEX IF NOT EXISTS idx_inscriptions_content_hash ON inscriptions(content_hash, chunk_index);
+    CREATE INDEX IF NOT EXISTS idx_inscription_content_hash ON inscription_content(content_hash);
+    CREATE INDEX IF NOT EXISTS idx_traits_name ON traits(name, value);
+    CREATE INDEX IF NOT EXISTS idx_traits_height ON traits(height);
     """
 
 
@@ -125,6 +173,12 @@ _MIGRATIONS = (
     ("soqune_utxos", "height", "BIGINT"),
     ("soqune_applied", "height", "BIGINT"),
     ("tx_outputs", "script_hex", "TEXT"),
+    ("sat_ranges", "height", "BIGINT NOT NULL DEFAULT 0"),
+    ("inscriptions", "metadata", "TEXT"),
+    ("inscriptions", "properties", "TEXT"),
+    ("inscriptions", "properties_encoding", "TEXT"),
+    ("inscriptions", "chunk_index", "BIGINT NOT NULL DEFAULT 0"),
+    ("inscriptions", "chunk_count", "BIGINT NOT NULL DEFAULT 1"),
 )
 
 _READY = set()

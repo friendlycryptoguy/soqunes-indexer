@@ -11,7 +11,7 @@ from soqindexer import schema  # noqa: E402
 from soqindexer.db import Database  # noqa: E402
 
 PG_URL = os.environ.get("SOQINDEXER_TEST_DB", "")
-_ALL = schema.CHAIN_TABLES + schema.PROTOCOL_TABLES + schema.MEMPOOL_TABLES + ("meta",)
+_ALL = schema.CHAIN_TABLES + schema.PROTOCOL_TABLES + schema.MEMPOOL_TABLES + schema.INSCRIPTION_TABLES + ("meta",)
 
 
 def open_test_db(tmpdir):

@@ -77,6 +77,10 @@ Environment variables: `SOQINDEXER_DB` (or `SOQUNES_DB`), `SOQ_RPC_URL`, `SOQ_RP
 The chain is the source of truth. Balances are credited from blocks only — there is no
 off-chain ledger, no signed intent, no second database to trust.
 
+The **published rules** are in [`PROTOCOL.md`](PROTOCOL.md): the message layout byte by byte, the
+width of every integer, how units are created/moved (and that they never split), what a malformed
+message does, what a spend with no message does, and how the indexer handles a replaced block.
+
 > **Credits.** The message design is inspired by the **Runes** protocol
 > ([specification](https://docs.ordinals.com/runes), reference implementation
 > [`ordinals/ord`](https://github.com/ordinals/ord), CC0-1.0). This project is an
@@ -99,9 +103,10 @@ OP_RETURN  OP_13  <data push>            (hex prefix: 6a 5d)
 | ≤ 255 | `0x4c` `OP_PUSHDATA1` | `4c [len][payload]` |
 | ≤ 65535 | `0x4d` `OP_PUSHDATA2` | `4d [len_lo][len_hi][payload]` |
 
-The payload is a flat list of **unsigned LEB128 integers**, interpreted as
+The payload is a flat list of **unsigned 64-bit LEB128 integers**, interpreted as
 `(tag, value, tag, value, …)` pairs. LEB128 is 7 bits per byte, least-significant group
-first, high bit = "continuation". Values wider than 63 bits are rejected.
+first, high bit = "continuation". A varint that is truncated, longer than 10 bytes, or
+whose value does not fit in 64 bits makes the message a **cenotaph** (see §6).
 
 Decoding rules:
 
@@ -210,7 +215,11 @@ message:
 2. The summed units are credited to the pointer target and a new token UTXO row is created.
 3. A `transfer` event is written.
 
-If the transaction spends no token UTXO, or the pointer target has no address, nothing moves.
+Any token UTXO a transaction spends is **allocated to its target output** — the `pointer` output if
+the message carries tag `91`, else the first address output. So a spend with no message, or a
+cenotaph, **carries** the input units to the first address output instead of stranding them. If the
+transaction has **no address output**, the consumed units are **not** re-credited (they are burned).
+See [`PROTOCOL.md`](PROTOCOL.md) §8.
 
 ### 7. Cenotaphs
 
@@ -225,7 +234,7 @@ A cenotaph is a message that decodes but has no protocol effect. It is written t
 | `etch` without a non-empty name | no effect |
 | `etch` with an already-etched name | no effect |
 | `etch` whose commit marker is missing/too young | no effect |
-| transfer whose pointer target has no address | no effect |
+| transfer whose transaction has no address output | input units consumed, not re-credited (burned) |
 
 `soqune_applied(txid)` is the idempotency guard: a txid is applied at most once, and the
 row carries the height so rollback can clear it.
@@ -415,9 +424,11 @@ Any function also accepts a raw `sqlite3.Connection`. Protocol-only entry points
 
 Known limitations (by design):
 
-* **No edicts.** Units always move as a whole UTXO to a single pointer target.
-* **No burn on pointer-less spends.** A token UTXO spent without a pointer message stays
-  assigned until a pointer transfer moves it.
+* **No edicts.** Units always move as a whole lump to a single target output (the `pointer` output,
+  else the first address output); they cannot be split across outputs.
+* **Default allocation.** A spend with no Soqunes message, or a cenotaph, still moves its input
+  units to the first address output (or burns them if there is no address output). Units are never
+  left on a spent outpoint. See `PROTOCOL.md` §8–§10.
 * Unresolved inputs (prevout unknown to the index) record `fee_sats=0` / `prev_address=NULL`.
 * The legacy `SOQ1:` plain-`OP_RETURN` text envelope is **not** part of the indexer; only
   `OP_RETURN OP_13` messages create protocol state.
