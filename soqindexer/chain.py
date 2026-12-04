@@ -7,12 +7,13 @@ spent outpoints (to re-mark unspent) and aggregated address deltas (to invert).
 import json
 import time
 
-from . import codec, protocol, schema
+from . import codec, protocol, sat_tracking, schema
 from .accounting import record_address_tx, set_meta, touch_address
 from .db import as_db
 
 CHAIN_TABLES = schema.CHAIN_TABLES
 PROTOCOL_TABLES = schema.PROTOCOL_TABLES
+INSCRIPTION_TABLES = schema.INSCRIPTION_TABLES
 
 
 class ReorgError(Exception):
@@ -130,6 +131,7 @@ def process_block(conn, block, height, utxo):
                 rx, sx = (net, 0) if net >= 0 else (0, -net)   # address is not both received and sent
                 if record_address_tx(db, address, txid, height, rx, sx):
                     bump(address, 4, 1)
+        sat_tracking.apply_block(db, txs, height, timestamp)
         db.execute("INSERT INTO blocks(height,hash,previous_hash,timestamp,tx_count,size,difficulty) VALUES(?,?,?,?,?,?,?) "
                    "ON CONFLICT(height) DO UPDATE SET hash=excluded.hash, previous_hash=excluded.previous_hash, timestamp=excluded.timestamp, "
                    "tx_count=excluded.tx_count, size=excluded.size, difficulty=excluded.difficulty",
@@ -158,6 +160,7 @@ def process_block(conn, block, height, utxo):
 def rollback_block(conn, height, utxo):
     """Undo exactly one indexed block (must be the current tip). Caller owns the transaction."""
     db = as_db(conn)
+    sat_tracking.rollback(db, height - 1)
     undo = db.fetchone("SELECT spent_json, addr_json FROM block_undo WHERE height=?", (height,))
     txids = [r["txid"] for r in db.fetchall("SELECT txid FROM transactions WHERE block_height=?", (height,))]
     # created outputs leave the cache
@@ -223,7 +226,7 @@ def find_fork(conn, rpc, max_depth=2000):
 def reset_chain(conn):
     """Drop all chain-derived state (chain + protocol). Application tables are untouched."""
     db = schema.ensure(conn)
-    for table in CHAIN_TABLES + PROTOCOL_TABLES:
+    for table in CHAIN_TABLES + PROTOCOL_TABLES + INSCRIPTION_TABLES:
         if db.table_exists(table):
             db.execute("DELETE FROM " + table)
     set_meta(db, "last_height", "-1")

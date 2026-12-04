@@ -11,7 +11,10 @@ UNIT = 100_000_000
 
 SOQUNES_TAG = {"body": 0, "divisibility": 1, "premine": 2, "name": 4, "spacers": 5, "symbol": 6,
                "mint": 20, "amount": 77, "cap": 78, "height_start": 79, "height_end": 80,
-               "offset_start": 81, "offset_end": 82, "pointer": 91}
+               "offset_start": 81, "offset_end": 82, "pointer": 91,
+               "content_type": 100, "content_len": 101,
+               "content_hash0": 102, "content_hash1": 103, "content_hash2": 104, "content_hash3": 105,
+               "carrier": 106, "chunk_count": 107, "chunk_index": 108, "label": 109}
 
 
 def parse_sats(value):
@@ -48,7 +51,12 @@ def leb128_encode(n):
 
 
 def leb128_decode(data, i):
-    """Return (value, next_index). Raises ValueError on truncation or >63-bit values."""
+    """Return (value, next_index). Raises ValueError on truncation or a value that does not fit in 64 bits.
+
+    Soqunes integers are unsigned LEB128, at most 10 bytes, max value 2**64 - 1
+    (`0xFFFFFFFFFFFFFFFF`). A truncated varint, a varint longer than 10 bytes, or one
+    whose value does not fit in 64 bits makes the message a cenotaph.
+    """
     result = 0
     shift = 0
     while True:
@@ -56,8 +64,12 @@ def leb128_decode(data, i):
             raise ValueError("truncated leb128")
         b = data[i]
         i += 1
+        if shift == 63 and (b & 0x7F) > 1:
+            raise ValueError("leb128 value exceeds 64 bits")
         result |= (b & 0x7F) << shift
         if not (b & 0x80):
+            if result > 0xFFFFFFFFFFFFFFFF:
+                raise ValueError("leb128 value exceeds 64 bits")
             return result, i
         shift += 7
         if shift > 63:
@@ -172,6 +184,96 @@ def decode_soqunes(raw):
     if SOQUNES_TAG["pointer"] in fields:
         return {"protocol": "SOQUNES", "kind": "TRANSFER", "pointer": fields[SOQUNES_TAG["pointer"]], "fields": ints}
     return {"protocol": "SOQUNES", "kind": "UNKNOWN", "fields": ints}
+
+
+# ---- SoqNFTs: content commitment (see SoqNFT.md §4.2) --------------------
+SOQNFT_CARRIER = {"reference": 0, "op_return": 1, "witness_v6": 2, "witness_v12_16": 3}
+_HASH_TAGS = ("content_hash0", "content_hash1", "content_hash2", "content_hash3")
+
+# content_type: a small on-chain enum (tag 100), mapped deterministically to a MIME type off-chain.
+# 0-31 standard media types; 32-63 reserved; 64-127 application/experimental; unknown -> octet-stream.
+CONTENT_TYPE = {
+    "text": 0, "json": 1, "svg": 2, "png": 3, "gif": 4, "html": 5,
+    "jpeg": 6, "webp": 7, "avif": 8, "pdf": 9, "mp3": 10, "ogg": 11,
+    "mp4": 12, "webm": 13, "glb": 14, "markdown": 15, "binary": 16,
+}
+CONTENT_TYPE_NAME = {v: k for k, v in CONTENT_TYPE.items()}
+CONTENT_TYPE_MIME = {
+    0: "text/plain; charset=utf-8", 1: "application/json",
+    2: "image/svg+xml", 3: "image/png", 4: "image/gif",
+    5: "text/html; charset=utf-8", 6: "image/jpeg", 7: "image/webp",
+    8: "image/avif", 9: "application/pdf", 10: "audio/mpeg", 11: "audio/ogg",
+    12: "video/mp4", 13: "video/webm", 14: "model/gltf-binary",
+    15: "text/markdown; charset=utf-8", 16: "application/octet-stream",
+}
+DEFAULT_CONTENT_TYPE = CONTENT_TYPE["binary"]
+DEFAULT_MIME = "application/octet-stream"
+
+
+def content_type_mime(content_type):
+    """MIME string for an on-chain content_type id (unknown -> application/octet-stream)."""
+    return CONTENT_TYPE_MIME.get(int(content_type), DEFAULT_MIME)
+
+
+def content_type_id(name):
+    """On-chain id for a content-type name (case-insensitive), or None if unknown."""
+    return CONTENT_TYPE.get(str(name).lower())
+
+
+
+def sha256_int_words(digest):
+    """32-byte SHA-256 -> four little-endian 64-bit words (each LEB128 encodes in <=10 bytes)."""
+    if len(digest) != 32:
+        raise ValueError("sha256 digest must be 32 bytes")
+    return [int.from_bytes(digest[i:i + 8], "little") for i in range(0, 32, 8)]
+
+
+def int_words_to_sha256(words):
+    """Inverse of `sha256_int_words`."""
+    if len(words) != 4:
+        raise ValueError("expected four 64-bit words")
+    return b"".join(int(w).to_bytes(8, "little") for w in words)
+
+
+def soqnft_encode_mint(token_id, content_hash, content_type, content_len, carrier,
+                        chunk_count=1, chunk_index=0, label=None):
+    """Encode a SoqNFT item: a Soqunes mint plus the content-commitment tags."""
+    ints = [SOQUNES_TAG["mint"], int(token_id),
+            SOQUNES_TAG["content_type"], int(content_type),
+            SOQUNES_TAG["content_len"], int(content_len)]
+    for tag, word in zip(_HASH_TAGS, sha256_int_words(content_hash)):
+        ints += [SOQUNES_TAG[tag], word]
+    ints += [SOQUNES_TAG["carrier"], int(carrier),
+             SOQUNES_TAG["chunk_count"], int(chunk_count),
+             SOQUNES_TAG["chunk_index"], int(chunk_index)]
+    if label:
+        ints += [SOQUNES_TAG["label"], int(label)]
+    return soqunes_encode(ints)
+
+
+def soqnft_decode(ints):
+    """Return the SoqNFT commitment for decoded message integers, or None if absent."""
+    if ints is None:
+        return None
+    fields = soqunes_fields(ints)
+    if SOQUNES_TAG["content_hash0"] not in fields:
+        return None
+    return {"token_id": fields.get(SOQUNES_TAG["mint"]),
+            "content_type": fields.get(SOQUNES_TAG["content_type"], 0),
+            "content_len": fields.get(SOQUNES_TAG["content_len"], 0),
+            "content_hash": int_words_to_sha256([fields.get(SOQUNES_TAG[t], 0) for t in _HASH_TAGS]),
+            "carrier": fields.get(SOQUNES_TAG["carrier"], 0),
+            "chunk_count": fields.get(SOQUNES_TAG["chunk_count"], 1),
+            "chunk_index": fields.get(SOQUNES_TAG["chunk_index"], 0),
+            "label": fields.get(SOQUNES_TAG["label"])}
+
+
+def soqnft_decode_script(script_hex):
+    """Decode a `6a5d` script into a SoqNFT commitment, or None (malformed -> None)."""
+    try:
+        return soqnft_decode(soqunes_ints(bytes.fromhex(script_hex or "")))
+    except (ValueError, TypeError):
+        return None
 
 
 # ---- plain OP_RETURN text ------------------------------------------------

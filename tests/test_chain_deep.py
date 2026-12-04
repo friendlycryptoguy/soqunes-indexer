@@ -395,12 +395,30 @@ class ProtocolTests(Base):
         self.assertEqual(self.one("SELECT units FROM soqune_utxos WHERE txid='x1'")["units"], 50)
         self.assertIsNotNone(self.one("SELECT 1 FROM soqune_events WHERE kind='transfer' AND txid='x1'"))
 
-    def test_transfer_without_pointer_does_not_move(self):
+    def test_spend_without_message_carries_units_to_first_output(self):
         sid = self._etch_token(amount=50, cap=10)
         self.apply(20, [tx("m1", [out(0.01, C), opret(codec.soqunes_encode_mint(sid))])])
         self.apply(21, [tx("x1", [out(0.005, D)], inputs=[("m1", 0)])])   # plain spend, no message
-        self.assertEqual(self.one("SELECT balance FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, C))["balance"], 50)
-        self.assertIsNone(self.one("SELECT 1 FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, D)))
+        self.assertEqual(self.one("SELECT balance FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, C))["balance"], 0)
+        self.assertEqual(self.one("SELECT balance FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, D))["balance"], 50)
+        self.assertEqual(self.one("SELECT units FROM soqune_utxos WHERE txid='x1'")["units"], 50)
+
+    def test_cenotaph_carries_input_units(self):
+        sid = self._etch_token(amount=50, cap=10)
+        self.apply(20, [tx("m1", [out(0.01, C), opret(codec.soqunes_encode_mint(sid))])])
+        self.apply(21, [tx("bad", [out(0.005, D), opret("6a5d03ffffff")], inputs=[("m1", 0)])])  # malformed
+        self.assertEqual(self.one("SELECT balance FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, D))["balance"], 50)
+        self.assertIsNotNone(self.one("SELECT 1 FROM soqune_applied WHERE txid='bad'"))
+
+    def test_mint_carries_and_mints_to_same_output(self):
+        # A tx that spends a token UTXO *and* mints the same token to the same output must
+        # credit both: balance and the token UTXO must hold carry + amount (additive upsert).
+        sid = self._etch_token(amount=7, cap=999)
+        self.apply(20, [tx("m1", [out(0.01, C), opret(codec.soqunes_encode_mint(sid))])])
+        rs = codec.soqunes_encode([codec.SOQUNES_TAG["mint"], sid, codec.SOQUNES_TAG["pointer"], 0])
+        self.apply(21, [tx("x2", [out(0.005, D), opret(rs)], inputs=[("m1", 0)])])
+        self.assertEqual(self.one("SELECT balance FROM soqune_balances WHERE soqune_id=? AND address=?", (sid, D))["balance"], 14)
+        self.assertEqual(self.one("SELECT units FROM soqune_utxos WHERE txid='x2' AND soqune_id=?", (sid,))["units"], 14)
 
     def test_apply_is_idempotent_per_txid(self):
         sid = self._etch_token(cap=10)
@@ -425,6 +443,14 @@ class CodecTests(unittest.TestCase):
         for n in (0, 1, 127, 128, 300, 2 ** 32, 2 ** 40 + 5):
             ints = codec.soqunes_ints(bytes.fromhex(codec.soqunes_encode([n])))
             self.assertEqual(ints, [n])
+
+    def test_leb128_is_u64(self):
+        top = 2 ** 64 - 1
+        self.assertEqual(codec.leb128_decode(codec.leb128_encode(top), 0)[0], top)
+        for bad in (b"\xff" * 9 + b"\x02",          # 2**64 -> does not fit u64
+                    b"\xff" * 10 + b"\x01"):        # longer than 10 bytes
+            with self.assertRaises(ValueError):
+                codec.leb128_decode(bad, 0)
 
     def test_soqunes_ints_rejects_non_message(self):
         self.assertIsNone(codec.soqunes_ints(bytes.fromhex("6a04deadbeef")))

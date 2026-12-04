@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "soqindexer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Soqucoin chain indexer + Soqunes protocol state machine. Single writer, reorg-safe (fork-point rollback), SQLite or PostgreSQL."
 readme = "README.md"
 license = "MIT"
